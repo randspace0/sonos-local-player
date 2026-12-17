@@ -383,7 +383,10 @@ let dragging = false, hasSpeaker = false, hasTrack = false, asked = false
 
 async function load() {
   const s = await api('state', null, 'GET')
-  if (!s) return
+  if (s) apply(s)
+}
+
+function apply(s) {
   hasSpeaker = !!s.speaker
   lastServerErrors = s.errors || []
   renderLog(lastServerErrors)
@@ -673,8 +676,17 @@ $('form').onsubmit = async e => {
   if (await add(v)) { say('Added: ' + v); $('q').value = ''; $('results').replaceChildren(); load() }
 }
 
-setInterval(load, 2000)
+// live state over Server-Sent Events: the server pushes only on change, so idle phones cost nothing
+let es = null
+function connect() {
+  if (es || document.hidden) return
+  es = new EventSource('/api/events')
+  es.onmessage = e => apply(JSON.parse(e.data))
+}
+function disconnect() { if (es) es.close(); es = null }
+document.addEventListener('visibilitychange', () => { if (document.hidden) disconnect(); else { connect(); load() } })
 setInterval(tick, 1000)
+connect()
 load()
 </script>
 </body>

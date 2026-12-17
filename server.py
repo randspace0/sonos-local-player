@@ -12,7 +12,7 @@ from collections import OrderedDict, deque
 from urllib.parse import urlencode
 from urllib.parse import urlparse, parse_qs
 import soco
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_from_directory
 from yt_dlp import YoutubeDL
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -252,19 +252,27 @@ def fetch(item, query):
     if not query.startswith(("http://", "https://")):
         query = f"ytsearch1:{query}"
     try:
-        with YoutubeDL(opts) as y:
-            info = y.extract_info(query, download=True)
-            info = info and (info["entries"][0] if "entries" in info else info)
-            if info is None or info.get("is_live"):
-                raise ValueError("live streams aren't supported")
-            item["title"] = info["title"]
-            item["vid"] = info["id"]
-            item["artist"] = item["artist"] or info.get("artist") or info.get("channel") or info.get("uploader")
-            d = info.get("duration")
-            item["dur"] = item["dur"] or mmss(d)
-            item["file"] = os.path.basename(y.prepare_filename(info))
-            if not os.path.exists(os.path.join(CACHE, item["file"])):
-                raise ValueError("download produced no audio file")
+        for attempt in range(3):  # YouTube sometimes refuses a stream URL with 403; a fresh extraction usually gets a good one
+            try:
+                with YoutubeDL(opts) as y:
+                    info = y.extract_info(query, download=True)
+                    info = info and (info["entries"][0] if "entries" in info else info)
+                    if info is None or info.get("is_live"):
+                        raise ValueError("live streams aren't supported")
+                    item["title"] = info["title"]
+                    item["vid"] = info["id"]
+                    item["artist"] = item["artist"] or info.get("artist") or info.get("channel") or info.get("uploader")
+                    d = info.get("duration")
+                    item["dur"] = item["dur"] or mmss(d)
+                    item["file"] = os.path.basename(y.prepare_filename(info))
+                    if not os.path.exists(os.path.join(CACHE, item["file"])):
+                        raise ValueError("download produced no audio file")
+                break
+            except Exception as e:
+                if "HTTP Error 403" not in str(e) or attempt == 2:
+                    raise
+                log_err(f"403 downloading '{item['title'][:60]}', retrying ({attempt + 1}/2)")
+                time.sleep(2)
         item["status"] = "ready"
         save()
     except Exception as e:
@@ -445,12 +453,46 @@ def need_speaker():
     return None if speaker else ("no speaker: the host has to pick one first", 409)
 
 
+def state_payload(host):
+    sp = speaker
+    return dict(current=current, queue=queue, host=host, autoplay=autoplay, quality=quality, errors=list(errors)[:30],
+                speaker=sp and {"name": sp.player_name, "ip": sp.ip_address}, **snap)
+
+
 # Every guest polls this; it only reads the snapshot, so extra phones add no Sonos traffic.
 @app.get("/api/state")
 def state():
-    sp = speaker
-    return jsonify(current=current, queue=queue, host=is_host(), autoplay=autoplay, quality=quality, errors=list(errors)[:30],
-                   speaker=sp and {"name": sp.player_name, "ip": sp.ip_address}, **snap)
+    return jsonify(state_payload(is_host()))
+
+
+def sse_tick(p, now, st):
+    """What one event stream sends this tick: the state on change, on a seek, or every 30s; a keep-alive every 15s; else nothing."""
+    key = json.dumps({k: v for k, v in p.items() if k != "position"}, sort_keys=True, default=str)
+    pos = secs(p["position"]) if p["position"] else None
+    expected = st["pos"] + ((now - st["sent"]) if p["playing"] else 0)
+    if key != st["key"] or (pos is not None and abs(pos - expected) > 2) or now - st["sent"] > 30:
+        st.update(key=key, pos=pos or 0, sent=now, write=now)
+        return f"data: {json.dumps(p, default=str)}\n\n"
+    if now - st["write"] > 15:
+        st["write"] = now
+        return ": keep-alive\n\n"
+    return None
+
+
+@app.get("/api/events")
+def events():
+    host = is_host()  # request context is gone once the generator runs
+
+    def stream():
+        st = {"key": None, "pos": 0, "sent": 0.0, "write": 0.0}
+        while True:
+            msg = sse_tick(state_payload(host), time.monotonic(), st)
+            if msg:
+                yield msg
+            time.sleep(1)
+
+    return Response(stream(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/speakers")
