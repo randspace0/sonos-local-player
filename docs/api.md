@@ -5,7 +5,7 @@ JSON over HTTP, no authentication. Errors are a plain-text body with a 4xx/5xx s
 ## Read
 
 ### `GET /api/state`
-The page polls this every 2 seconds.
+The page loads this once on start and after its own actions; live updates come from `/api/events`.
 
 ```json
 {
